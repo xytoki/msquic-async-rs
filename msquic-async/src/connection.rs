@@ -20,7 +20,7 @@ use bytes::Bytes;
 use libc::c_void;
 use msquic::ffi::QUIC_TLS_SECRETS__bindgen_ty_1;
 use thiserror::Error;
-use tracing::{info, trace};
+use tracing::{debug, info, trace, warn};
 
 #[derive(Clone)]
 pub struct Connection(Arc<ConnectionInstance>);
@@ -30,7 +30,28 @@ impl Connection {
     ///
     /// The connection is not started until `start` is called.
     pub fn new(registration: &msquic::Registration) -> Result<Self, ConnectionError> {
-        let inner = Arc::new(ConnectionInner::new(ConnectionState::Open, None, None));
+        Self::new_with_cert_validator(registration, None)
+    }
+
+    /// Create a new connection with an optional certificate validator.
+    ///
+    /// When `cert_validator` is `Some`, the `PeerCertificateReceived` event
+    /// is handled by calling the validator. The validator receives the raw
+    /// platform certificate handle and Schannel's deferred validation result.
+    ///
+    /// **Important**: You must also set the appropriate `CredentialFlags`
+    /// (`INDICATE_CERTIFICATE_RECEIVED`, `DEFER_CERTIFICATE_VALIDATION`)
+    /// on the `Configuration` for this to take effect.
+    pub fn new_with_cert_validator(
+        registration: &msquic::Registration,
+        cert_validator: Option<Arc<dyn CertValidator>>,
+    ) -> Result<Self, ConnectionError> {
+        let inner = Arc::new(ConnectionInner::new_with_cert_validator(
+            ConnectionState::Open,
+            None,
+            None,
+            cert_validator,
+        ));
         let inner_in_ev = inner.clone();
         let msquic_conn = msquic::Connection::open(registration, move |conn_ref, ev| {
             inner_in_ev.callback_handler_impl(conn_ref, ev)
@@ -637,6 +658,7 @@ impl Drop for ConnectionInstance {
 
 struct ConnectionInner {
     exclusive: Mutex<ConnectionInnerExclusive>,
+    cert_validator: Option<Arc<dyn CertValidator>>,
 }
 
 struct ConnectionInnerExclusive {
@@ -665,6 +687,15 @@ impl ConnectionInner {
         tls_secrets: Option<Box<msquic::ffi::QUIC_TLS_SECRETS>>,
         sslkeylog_file: Option<File>,
     ) -> Self {
+        Self::new_with_cert_validator(state, tls_secrets, sslkeylog_file, None)
+    }
+
+    fn new_with_cert_validator(
+        state: ConnectionState,
+        tls_secrets: Option<Box<msquic::ffi::QUIC_TLS_SECRETS>>,
+        sslkeylog_file: Option<File>,
+        cert_validator: Option<Arc<dyn CertValidator>>,
+    ) -> Self {
         Self {
             exclusive: Mutex::new(ConnectionInnerExclusive {
                 state,
@@ -685,6 +716,7 @@ impl ConnectionInner {
                 sslkeylog_file,
                 tls_secrets,
             }),
+            cert_validator,
         }
     }
 
@@ -1081,7 +1113,7 @@ impl ConnectionInner {
 
     fn callback_handler_impl(
         &self,
-        _connection: msquic::ConnectionRef,
+        connection: msquic::ConnectionRef,
         ev: msquic::ConnectionEvent,
     ) -> Result<(), msquic::Status> {
         match ev {
@@ -1141,6 +1173,49 @@ impl ConnectionInner {
             msquic::ConnectionEvent::NotifyRemoteAddressRemoved { sequence_number } => {
                 self.handle_event_notify_remote_address_removed(sequence_number)
             }
+            msquic::ConnectionEvent::PeerCertificateReceived {
+                certificate,
+                deferred_error_flags,
+                deferred_status,
+                chain,
+            } => {
+                trace!(
+                    "ConnectionInner({:p}) PeerCertificateReceived, deferred_status={:?}, flags=0x{:x}",
+                    self, deferred_status, deferred_error_flags
+                );
+
+                // If no validator is set, accept if system trusts, reject otherwise
+                if let Some(ref validator) = self.cert_validator {
+                    let info = PeerCertInfo {
+                        certificate,
+                        chain,
+                        deferred_status,
+                        deferred_error_flags,
+                    };
+                    let accepted = validator.validate(&info);
+                    debug!(
+                        "ConnectionInner({:p}) CertValidator result: accepted={}",
+                        self, accepted
+                    );
+                    // The callback return value is what MsQuic uses to accept/reject.
+                    // ConnectionCertificateValidationComplete is only for PENDING mode.
+                    if accepted {
+                        Ok(())
+                    } else {
+                        Err(msquic::Status(msquic::ffi::QUIC_STATUS_BAD_CERTIFICATE))
+                    }
+                } else if deferred_status.is_ok() {
+                    // No validator, system trusts → accept
+                    Ok(())
+                } else {
+                    // No validator, system does not trust → reject with original status
+                    warn!(
+                        "ConnectionInner({:p}) No cert validator set and system rejected cert (status={:#x})",
+                        self, deferred_status.0
+                    );
+                    Err(deferred_status)
+                }
+            }
             _ => {
                 trace!("ConnectionInner({:p}) Other callback", self);
                 Ok(())
@@ -1183,6 +1258,34 @@ pub enum ConnectionEvent {
     },
     /// A remote address has been removed.
     NotifyRemoteAddressRemoved { sequence_number: u64 },
+}
+
+/// Information about the peer's certificate, passed to the CertValidator callback.
+pub struct PeerCertInfo {
+    /// Raw pointer to the peer certificate (PCCERT_CONTEXT on Windows when not using portable mode).
+    /// Valid only during the callback invocation.
+    pub certificate: *mut c_void,
+    /// Raw pointer to the certificate chain (HCERTSTORE on Windows when not using portable mode).
+    /// Valid only during the callback invocation.
+    pub chain: *mut c_void,
+    /// The most severe validation error from Schannel's built-in verification.
+    /// A successful status means the system trusts this certificate.
+    pub deferred_status: msquic::Status,
+    /// Bit flags indicating which chain validation checks failed.
+    pub deferred_error_flags: u32,
+}
+
+/// Trait for custom certificate validation.
+///
+/// Implement this to provide custom certificate pinning or validation logic.
+/// The `validate` method is called synchronously on the MsQuic callback thread,
+/// so it must not block or perform async operations.
+pub trait CertValidator: Send + Sync {
+    /// Validate the peer's certificate.
+    ///
+    /// Return `true` to accept the certificate, `false` to reject it.
+    /// This is called on the MsQuic event callback thread — keep it fast.
+    fn validate(&self, info: &PeerCertInfo) -> bool;
 }
 
 /// Errors that can occur when managing a connection.
