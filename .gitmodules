@@ -1,6 +1,8 @@
 [submodule "msquic"]
 	path = msquic
 	url = https://github.com/microsoft/msquic.git
+	update = none
 [submodule "seera-msquic"]
 	path = seera-msquic
 	url = https://github.com/seera-networks/msquic.git
+	update = none
