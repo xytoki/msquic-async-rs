@@ -64,10 +64,13 @@ fn convert_connection_error(e: msquic_async::ConnectionError) -> ConnectionError
             ConnectionErrorIncoming::ApplicationClose { error_code }
         }
         msquic_async::ConnectionError::ShutdownByTransport(status, code) => {
+            // `try_as_status_code` names only the statuses `StatusCode` lists;
+            // a transport close can carry others, such as
+            // `QUIC_STATUS_TLS_ALERT(n)` for most TLS alerts.
             if matches!(
-                status.try_as_status_code().unwrap(),
-                msquic::StatusCode::QUIC_STATUS_CONNECTION_TIMEOUT
-                    | msquic::StatusCode::QUIC_STATUS_CONNECTION_IDLE
+                status.try_as_status_code(),
+                Ok(msquic::StatusCode::QUIC_STATUS_CONNECTION_TIMEOUT
+                    | msquic::StatusCode::QUIC_STATUS_CONNECTION_IDLE)
             ) {
                 ConnectionErrorIncoming::Timeout
             } else {
@@ -620,5 +623,38 @@ fn convert_write_error_to_stream_error(error: msquic_async::WriteError) -> Strea
         | error @ msquic_async::WriteError::OtherError(_) => {
             StreamErrorIncoming::Unknown(Box::new(error))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transport_close(status: msquic::Status) -> ConnectionErrorIncoming {
+        convert_connection_error(msquic_async::ConnectionError::ShutdownByTransport(
+            status, 0,
+        ))
+    }
+
+    #[test]
+    fn transport_close_with_an_unnamed_status_is_undefined() {
+        // QUIC_STATUS_TLS_ALERT(48), unknown_ca: alert 0 is CLOSE_NOTIFY on
+        // every platform, and `StatusCode` lists only alerts 0, 42-46 and 116.
+        let close_notify = msquic::Status::new(msquic::StatusCode::QUIC_STATUS_CLOSE_NOTIFY);
+        let status = msquic::Status(close_notify.0 + 48);
+        assert!(status.try_as_status_code().is_err());
+        assert!(matches!(
+            transport_close(status),
+            ConnectionErrorIncoming::Undefined(_)
+        ));
+    }
+
+    #[test]
+    fn transport_close_on_idle_is_a_timeout() {
+        let status = msquic::Status::new(msquic::StatusCode::QUIC_STATUS_CONNECTION_IDLE);
+        assert!(matches!(
+            transport_close(status),
+            ConnectionErrorIncoming::Timeout
+        ));
     }
 }
